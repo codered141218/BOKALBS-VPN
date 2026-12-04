@@ -575,7 +575,9 @@ func (s *Server) setNAT(f func(*NATStatus)) {
 func (s *Server) rendezvousLoop(ctx context.Context) {
 	rv := rendezvous.New(s.cfg.Rendezvous, s.psk)
 	go rv.Subscribe(ctx, func(m rendezvous.Message) {
-		if m.Role != rendezvous.RoleKnock || time.Since(time.Unix(m.Time, 0)) > 2*time.Minute {
+		// Age uses the rendezvous service's clock, so a player whose PC clock
+		// is wrong is not ignored.
+		if m.Role != rendezvous.RoleKnock || m.Age() > 2*time.Minute {
 			return
 		}
 		eps := netutil.ParseEndpoints(m.Endpoints, 8)

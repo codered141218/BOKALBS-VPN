@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +31,18 @@ type Ntfy struct {
 	mu     sync.Mutex
 	msgs   map[string][]message
 	subs   map[string][]chan message
+	kills  []chan struct{}
 	nextID int
+}
+
+// DropStreams ends every open subscription, like a network hiccup would.
+func (n *Ntfy) DropStreams() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, k := range n.kills {
+		close(k)
+	}
+	n.kills = nil
 }
 
 func NewNtfy() *Ntfy {
@@ -78,7 +90,25 @@ func (n *Ntfy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ch := make(chan message, 16)
 	n.mu.Lock()
+	// since=<message id> or since=<unix seconds> replays cached messages.
+	var replay []message
+	if s := r.URL.Query().Get("since"); s != "" {
+		after := -1
+		for i, m := range n.msgs[topic] {
+			if m.ID == s {
+				after = i
+			}
+		}
+		ts, tsErr := strconv.ParseInt(s, 10, 64)
+		for i, m := range n.msgs[topic] {
+			if (after >= 0 && i > after) || (after < 0 && tsErr == nil && m.Time >= ts) {
+				replay = append(replay, m)
+			}
+		}
+	}
 	n.subs[topic] = append(n.subs[topic], ch)
+	kill := make(chan struct{})
+	n.kills = append(n.kills, kill)
 	n.mu.Unlock()
 	defer func() {
 		n.mu.Lock()
@@ -93,10 +123,15 @@ func (n *Ntfy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	_ = enc.Encode(message{Event: "open", Topic: topic, Time: time.Now().Unix()})
+	for _, m := range replay {
+		_ = enc.Encode(m)
+	}
 	w.(http.Flusher).Flush()
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-kill:
 			return
 		case m := <-ch:
 			_ = enc.Encode(m)

@@ -20,9 +20,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,6 +58,19 @@ type Message struct {
 	// changes ports per connection (symmetric NAT), at the address of the
 	// first endpoint. The host punches towards all of them.
 	Ports []uint16 `json:"p,omitempty"`
+	// Received is when the rendezvous service got the message (unix
+	// seconds, from the service's clock; 0 if unknown). Unlike Time it does
+	// not depend on the sender's PC clock being right.
+	Received int64 `json:"-"`
+}
+
+// Age returns how long ago the message was posted, preferring the
+// service's clock over the sender's.
+func (m Message) Age() time.Duration {
+	if m.Received != 0 {
+		return time.Since(time.Unix(m.Received, 0))
+	}
+	return time.Since(time.Unix(m.Time, 0))
 }
 
 // Client talks to the rendezvous service for one network.
@@ -127,8 +142,19 @@ func (c *Client) Publish(ctx context.Context, m Message) error {
 }
 
 type event struct {
+	ID      string `json:"id"`
+	Time    int64  `json:"time"`
 	Event   string `json:"event"`
 	Message string `json:"message"`
+}
+
+func (c *Client) decode(ev event) (Message, bool) {
+	if ev.Event != "message" {
+		return Message{}, false
+	}
+	m, ok := c.open(ev.Message)
+	m.Received = ev.Time
+	return m, ok
 }
 
 func (c *Client) decodeStream(r io.Reader, fn func(Message)) error {
@@ -136,10 +162,10 @@ func (c *Client) decodeStream(r io.Reader, fn func(Message)) error {
 	sc.Buffer(make([]byte, 64*1024), 64*1024)
 	for sc.Scan() {
 		var ev event
-		if json.Unmarshal(bytes.TrimSpace(sc.Bytes()), &ev) != nil || ev.Event != "message" {
+		if json.Unmarshal(bytes.TrimSpace(sc.Bytes()), &ev) != nil {
 			continue
 		}
-		if m, ok := c.open(ev.Message); ok {
+		if m, ok := c.decode(ev); ok {
 			fn(m)
 		}
 	}
@@ -187,41 +213,78 @@ func (c *Client) Latest(ctx context.Context, role string, since time.Duration) (
 // ErrNotFound means nobody has announced themselves yet.
 var ErrNotFound = errors.New("not found")
 
+// streamClient is used for the long-lived subscription. It has no overall
+// timeout (the response never ends), but connecting must not hang.
+var streamClient = &http.Client{Transport: &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ResponseHeaderTimeout: 15 * time.Second,
+}}
+
+// deadAfter is how long a subscription may stay silent before it is treated
+// as dead. ntfy sends a keepalive every 45 seconds.
+var deadAfter = 70 * time.Second
+
+// reconnectWait is the pause before a dropped subscription reconnects.
+var reconnectWait = 3 * time.Second
+
 // Subscribe calls fn for every new message until ctx is cancelled,
-// reconnecting when the connection drops.
+// reconnecting when the connection drops. After a reconnect it first replays
+// the messages posted while it was disconnected, so a player who knocked
+// during a network hiccup (Wi-Fi change, PC waking from sleep) is not missed.
 func (c *Client) Subscribe(ctx context.Context, fn func(Message)) {
-	stream := &http.Client{} // no timeout: the response is a long-lived stream
+	// resume is where a reconnect picks up: the last message seen, or
+	// (before any message arrived) the time the stream was first opened.
+	resume := ""
 	for ctx.Err() == nil {
 		sctx, cancel := context.WithCancel(ctx)
-		req, _ := http.NewRequestWithContext(sctx, http.MethodGet, c.base+"/"+c.topic+"/json", nil)
-		resp, err := stream.Do(req)
+		u := c.base + "/" + c.topic + "/json"
+		if resume != "" {
+			u += "?" + url.Values{"since": {resume}}.Encode()
+		}
+		wait := reconnectWait
+		req, _ := http.NewRequestWithContext(sctx, http.MethodGet, u, nil)
+		resp, err := streamClient.Do(req)
 		if err == nil {
-			// ntfy sends a keepalive every 45s; treat 2 minutes of silence as a dead connection.
 			alive := make(chan struct{}, 1)
 			go func() {
-				t := time.NewTimer(2 * time.Minute)
+				t := time.NewTimer(deadAfter)
 				defer t.Stop()
 				for {
 					select {
 					case <-sctx.Done():
 						return
 					case <-alive:
-						t.Reset(2 * time.Minute)
+						t.Reset(deadAfter)
 					case <-t.C:
 						cancel()
 						return
 					}
 				}
 			}()
-			sc := bufio.NewScanner(resp.Body)
-			for sc.Scan() {
-				select {
-				case alive <- struct{}{}:
-				default:
+			if resp.StatusCode == http.StatusTooManyRequests {
+				wait = 30 * time.Second // the free service is rate limiting us
+			}
+			if resp.StatusCode/100 == 2 {
+				if resume == "" {
+					resume = strconv.FormatInt(time.Now().Unix()-5, 10)
 				}
-				var ev event
-				if json.Unmarshal(bytes.TrimSpace(sc.Bytes()), &ev) == nil && ev.Event == "message" {
-					if m, ok := c.open(ev.Message); ok {
+				sc := bufio.NewScanner(resp.Body)
+				sc.Buffer(make([]byte, 64*1024), 64*1024)
+				for sc.Scan() {
+					select {
+					case alive <- struct{}{}:
+					default:
+					}
+					var ev event
+					if json.Unmarshal(bytes.TrimSpace(sc.Bytes()), &ev) != nil {
+						continue
+					}
+					if ev.Event == "message" && ev.ID != "" {
+						resume = ev.ID
+					}
+					if m, ok := c.decode(ev); ok {
 						fn(m)
 					}
 				}
@@ -231,7 +294,7 @@ func (c *Client) Subscribe(ctx context.Context, fn func(Message)) {
 		cancel()
 		select {
 		case <-ctx.Done():
-		case <-time.After(5 * time.Second):
+		case <-time.After(wait):
 		}
 	}
 }
